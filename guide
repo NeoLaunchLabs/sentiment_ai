@@ -1,0 +1,1436 @@
+# SentimenAgent / Sentimen.ai — Panduan Pembangunan Lengkap
+
+> **Platform AI-powered on-chain sentiment trading di Base Network**
+> Stack: Next.js · Tailwind · Shadcn UI · Viem · Wagmi · OpenRouter · Farcaster/X API
+
+---
+
+## Daftar Isi
+
+1. [Arsitektur Sistem](#1-arsitektur-sistem)
+2. [Struktur Folder Proyek](#2-struktur-folder-proyek)
+3. [Implementasi Kode Step-by-Step](#3-implementasi-kode-step-by-step)
+   - [3a. Backend AI — OpenRouter Integration](#3a-backend-ai--openrouter-integration)
+   - [3b. Koneksi Base Network — Viem Swap](#3b-koneksi-base-network--viem-swap)
+   - [3c. Frontend Dashboard — React Component](#3c-frontend-dashboard--react-component)
+4. [Strategi Keamanan](#4-strategi-keamanan)
+5. [Roadmap Pengembangan (4 Sprint)](#5-roadmap-pengembangan-4-sprint)
+6. [Rekomendasi Model OpenRouter](#6-rekomendasi-model-openrouter)
+
+---
+
+## 1. Arsitektur Sistem
+
+### Alur Data End-to-End
+
+```
+Farcaster API ──┐
+                ├──► Ingestion Service ──► Sentiment Processor ──► OpenRouter AI
+X (Twitter) ───┘         (Queue/Redis)        (Clean & Batch)      (Llama-3/Mistral)
+                                                                         │
+                                                                         ▼
+                                                                  Decision Engine
+                                                              { sentiment, confidence,
+                                                                action: BUY|SELL|MINT }
+                                                                         │
+                                                   ┌─────────────────────┤
+                                                   ▼                     ▼
+                                             Viem + Wagmi          Risk Guard
+                                           (Tx Builder)         (Slippage Check)
+                                                   │
+                                                   ▼
+                                            Base Network L2
+                                         ┌──────┴──────┐
+                                         ▼             ▼
+                                    DEX Swap      Clanker Mint
+                                   (Uniswap v3)   (Token Launch)
+```
+
+### Decision Making Logic
+
+AI memutuskan tindakan berdasarkan dua parameter utama: `sentiment` dan `confidence`.
+
+```
+IF   sentiment == "bullish" AND confidence >= 0.75  →  BUY
+IF   sentiment == "bearish" AND confidence >= 0.75  →  SELL
+IF   sentiment == "viral"   AND confidence >= 0.85  →  MINT (launch token via Clanker)
+ELSE                                                →  HOLD (tidak ada aksi on-chain)
+```
+
+**Parameter tambahan yang mempengaruhi keputusan:**
+
+| Parameter | Keterangan |
+|---|---|
+| `volume` | Jumlah cast/tweet dalam 1 jam terakhir tentang token tersebut |
+| `momentum` | Perubahan sentimen dalam 15 menit terakhir (naik/turun) |
+| `confidence` | Skor kepercayaan AI 0.0–1.0 |
+| `risk_level` | User preference: conservative / moderate / aggressive |
+
+---
+
+## 2. Struktur Folder Proyek
+
+```
+sentimen-ai/
+├── .env.local                    # Semua secret keys (JANGAN commit ke git)
+├── .env.example                  # Template env untuk tim
+├── next.config.ts
+├── tailwind.config.ts
+├── package.json
+│
+├── app/                          # Next.js App Router
+│   ├── layout.tsx                # Root layout + Wagmi/QueryClient Provider
+│   ├── page.tsx                  # Landing page
+│   ├── dashboard/
+│   │   └── page.tsx              # Main dashboard (protected)
+│   └── api/                      # API Routes (server-side only, aman)
+│       ├── sentiment/
+│       │   └── analyze/route.ts  # POST: kirim teks → OpenRouter → return JSON
+│       ├── trade/
+│       │   └── execute/route.ts  # POST: terima signal → eksekusi on-chain
+│       ├── social/
+│       │   ├── farcaster/route.ts
+│       │   └── twitter/route.ts
+│       └── webhook/
+│           └── route.ts          # Webhook listener untuk event on-chain
+│
+├── components/
+│   ├── ui/                       # Shadcn UI components (auto-generated)
+│   ├── dashboard/
+│   │   ├── SentimentFeed.tsx     # Real-time sentiment list
+│   │   ├── AutoTradeToggle.tsx   # Toggle + risk controls
+│   │   ├── TradeHistory.tsx      # Riwayat transaksi on-chain
+│   │   ├── TokenCard.tsx         # Kartu per-token dengan sentiment score
+│   │   └── ConfidenceGauge.tsx   # Visual gauge AI confidence
+│   ├── wallet/
+│   │   ├── ConnectButton.tsx     # Coinbase Smart Wallet connect
+│   │   └── WalletStatus.tsx      # Balance + address display
+│   └── layout/
+│       ├── Header.tsx
+│       └── Sidebar.tsx
+│
+├── hooks/
+│   ├── useSentimentStream.ts     # SSE / WebSocket untuk real-time feed
+│   ├── useAutoTrade.ts           # State management Auto-Trade
+│   ├── useTradeExecution.ts      # Hook untuk trigger swap/mint
+│   ├── useTokenBalance.ts        # Read balance via Wagmi
+│   └── useTradeHistory.ts        # Fetch riwayat dari DB/on-chain
+│
+├── lib/
+│   ├── ai/
+│   │   ├── openrouter.ts         # OpenRouter API client
+│   │   ├── prompts.ts            # System prompts untuk analisis sentimen
+│   │   └── decision.ts          # Decision engine logic
+│   ├── blockchain/
+│   │   ├── viem-client.ts        # Viem public + wallet client
+│   │   ├── swap.ts               # Uniswap v3 swap function
+│   │   ├── clanker.ts            # Clanker token launch
+│   │   └── abis/                 # ABI files untuk kontrak
+│   │       ├── uniswap-v3.ts
+│   │       └── clanker.ts
+│   ├── social/
+│   │   ├── farcaster.ts          # Farcaster Hub API client
+│   │   └── twitter.ts            # X API v2 client
+│   ├── queue/
+│   │   └── redis.ts              # Bull queue untuk batch processing
+│   └── utils/
+│       ├── rate-limiter.ts
+│       └── logger.ts
+│
+├── store/
+│   └── sentimentStore.ts         # Zustand store untuk global state
+│
+└── types/
+    ├── sentiment.ts              # TypeScript types untuk AI response
+    ├── trade.ts                  # Types untuk trade signal
+    └── social.ts                 # Types untuk social media data
+```
+
+---
+
+## 3. Implementasi Kode Step-by-Step
+
+### 3a. Backend AI — OpenRouter Integration
+
+#### `types/sentiment.ts`
+
+```typescript
+export type SentimentValue = "bullish" | "bearish" | "neutral" | "viral";
+export type TradeAction = "BUY" | "SELL" | "MINT" | "HOLD";
+
+export interface SentimentAnalysis {
+  sentiment: SentimentValue;
+  confidence: number;       // 0.0 – 1.0
+  action: TradeAction;
+  reasoning: string;        // Penjelasan singkat dari AI
+  keywords: string[];       // Kata kunci yang memengaruhi keputusan
+  volume_signal: "low" | "medium" | "high";
+}
+
+export interface SocialPost {
+  id: string;
+  platform: "farcaster" | "twitter";
+  text: string;
+  author: string;
+  timestamp: string;
+  engagement: {
+    likes: number;
+    reposts: number;
+    replies: number;
+  };
+}
+```
+
+#### `lib/ai/prompts.ts`
+
+```typescript
+export const SENTIMENT_SYSTEM_PROMPT = `
+Kamu adalah analis sentimen kripto profesional. Tugasmu adalah menganalisis 
+teks dari media sosial (Farcaster/X) dan menentukan sentimen pasar.
+
+ATURAN KETAT:
+1. Selalu balas HANYA dengan JSON valid, tidak ada teks lain di luar JSON.
+2. Nilai "confidence" harus antara 0.0 dan 1.0.
+3. Gunakan "viral" hanya jika ada tanda-tanda momentum sangat kuat dan trending.
+4. "action" harus BUY, SELL, MINT, atau HOLD.
+
+FORMAT RESPONS (WAJIB):
+{
+  "sentiment": "bullish" | "bearish" | "neutral" | "viral",
+  "confidence": 0.0,
+  "action": "BUY" | "SELL" | "MINT" | "HOLD",
+  "reasoning": "penjelasan singkat dalam 1 kalimat",
+  "keywords": ["kata1", "kata2"],
+  "volume_signal": "low" | "medium" | "high"
+}
+`.trim();
+
+export function buildUserPrompt(posts: string[], tokenSymbol: string): string {
+  return `
+Analisis sentimen untuk token $${tokenSymbol} berdasarkan ${posts.length} post berikut:
+
+${posts.map((p, i) => `[${i + 1}] ${p}`).join("\n")}
+
+Berikan analisis JSON berdasarkan keseluruhan sentimen dari semua post di atas.
+`.trim();
+}
+```
+
+#### `lib/ai/openrouter.ts`
+
+```typescript
+import { SentimentAnalysis, SocialPost } from "@/types/sentiment";
+import { SENTIMENT_SYSTEM_PROMPT, buildUserPrompt } from "./prompts";
+
+// PENTING: file ini hanya boleh dipanggil dari server-side (API Routes)
+// API Key TIDAK PERNAH dikirim ke client
+
+const OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions";
+
+// Urutan model: coba yang paling efisien dulu, fallback ke yang lebih besar
+const MODEL_PRIORITY = [
+  "meta-llama/llama-3.1-8b-instruct:free",
+  "mistralai/mistral-7b-instruct:free",
+  "microsoft/phi-3-mini-128k-instruct:free",
+];
+
+interface OpenRouterResponse {
+  choices: Array<{
+    message: {
+      content: string;
+    };
+  }>;
+  usage?: {
+    prompt_tokens: number;
+    completion_tokens: number;
+  };
+}
+
+async function callOpenRouter(
+  systemPrompt: string,
+  userPrompt: string,
+  modelIndex = 0
+): Promise<string> {
+  if (modelIndex >= MODEL_PRIORITY.length) {
+    throw new Error("Semua model OpenRouter gagal diakses");
+  }
+
+  const model = MODEL_PRIORITY[modelIndex];
+
+  try {
+    const response = await fetch(OPENROUTER_API_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
+        "Content-Type": "application/json",
+        "HTTP-Referer": process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000",
+        "X-Title": "SentimenAgent",
+      },
+      body: JSON.stringify({
+        model,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
+        ],
+        temperature: 0.1,         // Rendah = lebih deterministik
+        max_tokens: 512,
+        response_format: { type: "json_object" }, // Paksa output JSON
+      }),
+    });
+
+    if (!response.ok) {
+      const error = await response.text();
+      console.error(`Model ${model} error: ${error}`);
+      // Fallback ke model berikutnya
+      return callOpenRouter(systemPrompt, userPrompt, modelIndex + 1);
+    }
+
+    const data: OpenRouterResponse = await response.json();
+    return data.choices[0].message.content;
+  } catch (err) {
+    console.error(`Model ${model} exception:`, err);
+    return callOpenRouter(systemPrompt, userPrompt, modelIndex + 1);
+  }
+}
+
+export async function analyzeSentiment(
+  posts: SocialPost[],
+  tokenSymbol: string
+): Promise<SentimentAnalysis> {
+  // Ambil teks dari setiap post, batasi 500 karakter per post
+  const postTexts = posts
+    .map((p) => p.text.slice(0, 500))
+    .slice(0, 20); // Batasi 20 post per analisis
+
+  const userPrompt = buildUserPrompt(postTexts, tokenSymbol);
+
+  const rawResponse = await callOpenRouter(
+    SENTIMENT_SYSTEM_PROMPT,
+    userPrompt
+  );
+
+  // Parse dan validasi response
+  let parsed: SentimentAnalysis;
+  try {
+    parsed = JSON.parse(rawResponse);
+  } catch {
+    throw new Error(`AI response bukan JSON valid: ${rawResponse}`);
+  }
+
+  // Validasi field wajib
+  const requiredFields: (keyof SentimentAnalysis)[] = [
+    "sentiment", "confidence", "action", "reasoning",
+  ];
+  for (const field of requiredFields) {
+    if (parsed[field] === undefined) {
+      throw new Error(`Field '${field}' hilang dari response AI`);
+    }
+  }
+
+  // Pastikan confidence dalam range yang benar
+  parsed.confidence = Math.max(0, Math.min(1, parsed.confidence));
+
+  return parsed;
+}
+```
+
+#### `app/api/sentiment/analyze/route.ts`
+
+```typescript
+import { NextRequest, NextResponse } from "next/server";
+import { analyzeSentiment } from "@/lib/ai/openrouter";
+import { SocialPost } from "@/types/sentiment";
+
+// Rate limiting sederhana (gunakan Redis di produksi)
+const requestCounts = new Map<string, { count: number; resetAt: number }>();
+
+function isRateLimited(ip: string): boolean {
+  const now = Date.now();
+  const limit = requestCounts.get(ip);
+  
+  if (!limit || limit.resetAt < now) {
+    requestCounts.set(ip, { count: 1, resetAt: now + 60_000 });
+    return false;
+  }
+  
+  if (limit.count >= 10) return true; // Maks 10 request/menit per IP
+  limit.count++;
+  return false;
+}
+
+export async function POST(req: NextRequest) {
+  // Auth check (gunakan middleware di produksi)
+  const apiKey = req.headers.get("x-api-key");
+  if (apiKey !== process.env.INTERNAL_API_KEY) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  const ip = req.headers.get("x-forwarded-for") ?? "unknown";
+  if (isRateLimited(ip)) {
+    return NextResponse.json({ error: "Too many requests" }, { status: 429 });
+  }
+
+  try {
+    const body = await req.json();
+    const { posts, tokenSymbol } = body as {
+      posts: SocialPost[];
+      tokenSymbol: string;
+    };
+
+    if (!posts?.length || !tokenSymbol) {
+      return NextResponse.json(
+        { error: "Parameter 'posts' dan 'tokenSymbol' wajib diisi" },
+        { status: 400 }
+      );
+    }
+
+    const analysis = await analyzeSentiment(posts, tokenSymbol);
+
+    return NextResponse.json({
+      success: true,
+      data: analysis,
+      meta: {
+        postCount: posts.length,
+        analyzedAt: new Date().toISOString(),
+        tokenSymbol,
+      },
+    });
+  } catch (err) {
+    console.error("Sentiment analysis error:", err);
+    return NextResponse.json(
+      { error: "Gagal menganalisis sentimen" },
+      { status: 500 }
+    );
+  }
+}
+```
+
+---
+
+### 3b. Koneksi Base Network — Viem Swap
+
+#### `lib/blockchain/viem-client.ts`
+
+```typescript
+import { createPublicClient, createWalletClient, http } from "viem";
+import { base } from "viem/chains";
+import { privateKeyToAccount } from "viem/accounts";
+
+// Public client: untuk membaca state blockchain (tidak butuh private key)
+export const publicClient = createPublicClient({
+  chain: base,
+  transport: http(process.env.BASE_RPC_URL ?? "https://mainnet.base.org"),
+});
+
+// Wallet client: untuk menandatangani dan mengirim transaksi
+// PENTING: Private key HANYA ada di server (tidak pernah ke client)
+export function getWalletClient() {
+  const privateKey = process.env.AGENT_PRIVATE_KEY;
+  if (!privateKey) throw new Error("AGENT_PRIVATE_KEY tidak dikonfigurasi");
+  
+  const account = privateKeyToAccount(`0x${privateKey.replace("0x", "")}`);
+  
+  return createWalletClient({
+    account,
+    chain: base,
+    transport: http(process.env.BASE_RPC_URL ?? "https://mainnet.base.org"),
+  });
+}
+```
+
+#### `lib/blockchain/swap.ts`
+
+```typescript
+import { parseUnits, parseAbi, encodeFunctionData, Address } from "viem";
+import { publicClient, getWalletClient } from "./viem-client";
+import { SentimentAnalysis } from "@/types/sentiment";
+
+// Uniswap v3 SwapRouter02 di Base
+const SWAP_ROUTER_ADDRESS: Address =
+  "0x2626664c2603336E57B271c5C0b26F421741e481";
+
+// Slippage tolerance: 0.5% default, maks 2%
+const DEFAULT_SLIPPAGE_BPS = 50;   // 0.5%
+const MAX_SLIPPAGE_BPS = 200;      // 2%
+
+// Batas maksimum ETH per trade (circuit breaker)
+const MAX_TRADE_ETH = 0.1; // 0.1 ETH per trade
+
+interface SwapParams {
+  tokenIn: Address;
+  tokenOut: Address;
+  amountIn: bigint;
+  slippageBps?: number;
+  deadline?: number;
+}
+
+interface SwapResult {
+  txHash: string;
+  amountIn: string;
+  estimatedAmountOut: string;
+  status: "pending" | "success" | "failed";
+}
+
+// ABI minimal untuk SwapRouter02
+const SWAP_ROUTER_ABI = parseAbi([
+  "function exactInputSingle((address tokenIn, address tokenOut, uint24 fee, address recipient, uint256 amountIn, uint256 amountOutMinimum, uint160 sqrtPriceLimitX96) params) external payable returns (uint256 amountOut)",
+]);
+
+export async function executeSwap(
+  params: SwapParams,
+  analysis: SentimentAnalysis
+): Promise<SwapResult> {
+  // Safety checks SEBELUM transaksi
+  if (analysis.confidence < 0.75) {
+    throw new Error(
+      `Confidence ${analysis.confidence} terlalu rendah, minimum 0.75`
+    );
+  }
+
+  const slippage = Math.min(
+    params.slippageBps ?? DEFAULT_SLIPPAGE_BPS,
+    MAX_SLIPPAGE_BPS
+  );
+
+  // Konversi amountIn ke ETH untuk cek limit
+  const amountInEth = Number(params.amountIn) / 1e18;
+  if (amountInEth > MAX_TRADE_ETH) {
+    throw new Error(
+      `Trade amount ${amountInEth} ETH melebihi batas ${MAX_TRADE_ETH} ETH`
+    );
+  }
+
+  const walletClient = getWalletClient();
+  const deadline = params.deadline ?? Math.floor(Date.now() / 1000) + 300; // 5 menit
+
+  // Estimasi amountOut minimum dengan slippage
+  // Di produksi: gunakan Uniswap SDK atau quoter contract untuk quote akurat
+  const estimatedAmountOut = params.amountIn; // Placeholder
+  const amountOutMinimum =
+    (estimatedAmountOut * BigInt(10000 - slippage)) / BigInt(10000);
+
+  const calldata = encodeFunctionData({
+    abi: SWAP_ROUTER_ABI,
+    functionName: "exactInputSingle",
+    args: [
+      {
+        tokenIn: params.tokenIn,
+        tokenOut: params.tokenOut,
+        fee: 3000, // 0.3% pool fee
+        recipient: walletClient.account.address,
+        amountIn: params.amountIn,
+        amountOutMinimum,
+        sqrtPriceLimitX96: BigInt(0),
+      },
+    ],
+  });
+
+  // Simulasikan transaksi terlebih dahulu (dry-run)
+  try {
+    await publicClient.simulateContract({
+      address: SWAP_ROUTER_ADDRESS,
+      abi: SWAP_ROUTER_ABI,
+      functionName: "exactInputSingle",
+      args: [
+        {
+          tokenIn: params.tokenIn,
+          tokenOut: params.tokenOut,
+          fee: 3000,
+          recipient: walletClient.account.address,
+          amountIn: params.amountIn,
+          amountOutMinimum,
+          sqrtPriceLimitX96: BigInt(0),
+        },
+      ],
+      account: walletClient.account,
+    });
+  } catch (simErr) {
+    throw new Error(
+      `Simulasi transaksi gagal, membatalkan untuk keamanan: ${simErr}`
+    );
+  }
+
+  // Kirim transaksi ke Base Network
+  const txHash = await walletClient.sendTransaction({
+    to: SWAP_ROUTER_ADDRESS,
+    data: calldata,
+    value: params.tokenIn === "0x4200000000000000000000000000000000000006"
+      ? params.amountIn  // Native ETH
+      : BigInt(0),
+  });
+
+  return {
+    txHash,
+    amountIn: amountInEth.toFixed(6),
+    estimatedAmountOut: (Number(estimatedAmountOut) / 1e18).toFixed(6),
+    status: "pending",
+  };
+}
+```
+
+#### `app/api/trade/execute/route.ts`
+
+```typescript
+import { NextRequest, NextResponse } from "next/server";
+import { executeSwap } from "@/lib/blockchain/swap";
+import { SentimentAnalysis, TradeAction } from "@/types/sentiment";
+import { parseUnits, Address } from "viem";
+
+// Token addresses di Base Network
+const TOKENS: Record<string, Address> = {
+  WETH: "0x4200000000000000000000000000000000000006",
+  USDC: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+};
+
+export async function POST(req: NextRequest) {
+  const apiKey = req.headers.get("x-api-key");
+  if (apiKey !== process.env.INTERNAL_API_KEY) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  const body = await req.json();
+  const { analysis, tokenSymbol, tradeAmountEth = "0.01" } = body as {
+    analysis: SentimentAnalysis;
+    tokenSymbol: string;
+    tradeAmountEth: string;
+  };
+
+  // Validasi action
+  if (analysis.action === "HOLD") {
+    return NextResponse.json({
+      success: true,
+      message: "AI memutuskan HOLD, tidak ada transaksi",
+      action: "HOLD",
+    });
+  }
+
+  try {
+    let result;
+
+    if (analysis.action === "BUY") {
+      result = await executeSwap(
+        {
+          tokenIn: TOKENS.USDC,
+          tokenOut: TOKENS.WETH,
+          amountIn: parseUnits(tradeAmountEth, 6), // USDC = 6 decimals
+          slippageBps: 50,
+        },
+        analysis
+      );
+    } else if (analysis.action === "SELL") {
+      result = await executeSwap(
+        {
+          tokenIn: TOKENS.WETH,
+          tokenOut: TOKENS.USDC,
+          amountIn: parseUnits(tradeAmountEth, 18), // ETH = 18 decimals
+          slippageBps: 50,
+        },
+        analysis
+      );
+    }
+
+    return NextResponse.json({
+      success: true,
+      action: analysis.action,
+      data: result,
+      analysis: {
+        sentiment: analysis.sentiment,
+        confidence: analysis.confidence,
+        reasoning: analysis.reasoning,
+      },
+    });
+  } catch (err) {
+    console.error("Trade execution error:", err);
+    return NextResponse.json(
+      {
+        success: false,
+        error: err instanceof Error ? err.message : "Trade gagal",
+      },
+      { status: 500 }
+    );
+  }
+}
+```
+
+---
+
+### 3c. Frontend Dashboard — React Component
+
+#### `hooks/useSentimentStream.ts`
+
+```typescript
+import { useEffect, useState, useCallback } from "react";
+import { SentimentAnalysis } from "@/types/sentiment";
+
+interface SentimentFeedItem extends SentimentAnalysis {
+  id: string;
+  tokenSymbol: string;
+  timestamp: string;
+  postCount: number;
+}
+
+export function useSentimentStream(tokenSymbol: string) {
+  const [feed, setFeed] = useState<SentimentFeedItem[]>([]);
+  const [isConnected, setIsConnected] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    // Server-Sent Events untuk real-time feed
+    const es = new EventSource(`/api/social/stream?token=${tokenSymbol}`);
+
+    es.onopen = () => setIsConnected(true);
+
+    es.onmessage = (event) => {
+      try {
+        const item: SentimentFeedItem = JSON.parse(event.data);
+        setFeed((prev) => [item, ...prev].slice(0, 50)); // Simpan maks 50 item
+      } catch {
+        console.warn("Invalid SSE data:", event.data);
+      }
+    };
+
+    es.onerror = () => {
+      setIsConnected(false);
+      setError("Koneksi terputus, mencoba reconnect...");
+    };
+
+    return () => {
+      es.close();
+      setIsConnected(false);
+    };
+  }, [tokenSymbol]);
+
+  const clearFeed = useCallback(() => setFeed([]), []);
+
+  return { feed, isConnected, error, clearFeed };
+}
+```
+
+#### `hooks/useAutoTrade.ts`
+
+```typescript
+import { useState, useCallback } from "react";
+import { SentimentAnalysis } from "@/types/sentiment";
+
+interface AutoTradeConfig {
+  enabled: boolean;
+  minConfidence: number;   // 0.0 – 1.0
+  maxTradeEth: string;     // ETH amount string
+  slippageBps: number;     // basis points
+}
+
+interface TradeLog {
+  id: string;
+  timestamp: string;
+  action: string;
+  txHash?: string;
+  status: "pending" | "success" | "failed";
+  reasoning: string;
+}
+
+const DEFAULT_CONFIG: AutoTradeConfig = {
+  enabled: false,
+  minConfidence: 0.8,    // Minimal 80% confidence
+  maxTradeEth: "0.01",  // Maks 0.01 ETH per trade
+  slippageBps: 50,      // 0.5% slippage
+};
+
+export function useAutoTrade() {
+  const [config, setConfig] = useState<AutoTradeConfig>(DEFAULT_CONFIG);
+  const [tradeLogs, setTradeLogs] = useState<TradeLog[]>([]);
+  const [isTrading, setIsTrading] = useState(false);
+
+  const executeTrade = useCallback(
+    async (analysis: SentimentAnalysis, tokenSymbol: string) => {
+      if (!config.enabled) return;
+      if (analysis.confidence < config.minConfidence) return;
+      if (analysis.action === "HOLD") return;
+
+      setIsTrading(true);
+
+      const logId = Date.now().toString();
+      const pendingLog: TradeLog = {
+        id: logId,
+        timestamp: new Date().toISOString(),
+        action: analysis.action,
+        status: "pending",
+        reasoning: analysis.reasoning,
+      };
+
+      setTradeLogs((prev) => [pendingLog, ...prev]);
+
+      try {
+        const response = await fetch("/api/trade/execute", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-api-key": process.env.NEXT_PUBLIC_INTERNAL_API_KEY ?? "",
+          },
+          body: JSON.stringify({
+            analysis,
+            tokenSymbol,
+            tradeAmountEth: config.maxTradeEth,
+          }),
+        });
+
+        const result = await response.json();
+
+        setTradeLogs((prev) =>
+          prev.map((log) =>
+            log.id === logId
+              ? {
+                  ...log,
+                  status: result.success ? "success" : "failed",
+                  txHash: result.data?.txHash,
+                }
+              : log
+          )
+        );
+      } catch (err) {
+        setTradeLogs((prev) =>
+          prev.map((log) =>
+            log.id === logId ? { ...log, status: "failed" } : log
+          )
+        );
+      } finally {
+        setIsTrading(false);
+      }
+    },
+    [config]
+  );
+
+  const updateConfig = useCallback((updates: Partial<AutoTradeConfig>) => {
+    setConfig((prev) => ({ ...prev, ...updates }));
+  }, []);
+
+  return { config, updateConfig, tradeLogs, isTrading, executeTrade };
+}
+```
+
+#### `components/dashboard/SentimentFeed.tsx`
+
+```tsx
+"use client";
+
+import { useSentimentStream } from "@/hooks/useSentimentStream";
+import { Badge } from "@/components/ui/badge";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { cn } from "@/lib/utils";
+
+const SENTIMENT_CONFIG = {
+  bullish: {
+    label: "Bullish",
+    color: "bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200",
+    dot: "bg-green-500",
+  },
+  bearish: {
+    label: "Bearish",
+    color: "bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200",
+    dot: "bg-red-500",
+  },
+  neutral: {
+    label: "Neutral",
+    color: "bg-gray-100 text-gray-700 dark:bg-gray-800 dark:text-gray-300",
+    dot: "bg-gray-400",
+  },
+  viral: {
+    label: "Viral 🔥",
+    color:
+      "bg-orange-100 text-orange-800 dark:bg-orange-900 dark:text-orange-200",
+    dot: "bg-orange-500",
+  },
+};
+
+const ACTION_CONFIG = {
+  BUY: "bg-green-500 text-white",
+  SELL: "bg-red-500 text-white",
+  MINT: "bg-purple-500 text-white",
+  HOLD: "bg-gray-400 text-white",
+};
+
+export function SentimentFeed({ tokenSymbol }: { tokenSymbol: string }) {
+  const { feed, isConnected, error } = useSentimentStream(tokenSymbol);
+
+  return (
+    <Card className="h-full">
+      <CardHeader className="pb-3">
+        <div className="flex items-center justify-between">
+          <CardTitle className="text-base font-semibold">
+            Real-time Sentiment Feed
+          </CardTitle>
+          <div className="flex items-center gap-2">
+            <div
+              className={cn(
+                "h-2 w-2 rounded-full",
+                isConnected ? "bg-green-500 animate-pulse" : "bg-red-400"
+              )}
+            />
+            <span className="text-xs text-muted-foreground">
+              {isConnected ? "Live" : "Disconnected"}
+            </span>
+          </div>
+        </div>
+        {error && (
+          <p className="text-xs text-amber-500">{error}</p>
+        )}
+      </CardHeader>
+
+      <CardContent className="p-0">
+        <ScrollArea className="h-[480px] px-4">
+          {feed.length === 0 ? (
+            <div className="flex items-center justify-center h-32 text-muted-foreground text-sm">
+              Menunggu data sentimen...
+            </div>
+          ) : (
+            <div className="space-y-3 pb-4">
+              {feed.map((item) => {
+                const sentConf = SENTIMENT_CONFIG[item.sentiment];
+                return (
+                  <div
+                    key={item.id}
+                    className="border rounded-lg p-3 space-y-2 hover:bg-muted/30 transition-colors"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <div
+                          className={cn(
+                            "h-2 w-2 rounded-full flex-shrink-0",
+                            sentConf.dot
+                          )}
+                        />
+                        <Badge
+                          variant="secondary"
+                          className={cn("text-xs", sentConf.color)}
+                        >
+                          {sentConf.label}
+                        </Badge>
+                        <Badge
+                          className={cn(
+                            "text-xs",
+                            ACTION_CONFIG[item.action]
+                          )}
+                        >
+                          {item.action}
+                        </Badge>
+                      </div>
+                      <span className="text-xs text-muted-foreground flex-shrink-0">
+                        {new Date(item.timestamp).toLocaleTimeString("id-ID")}
+                      </span>
+                    </div>
+
+                    <p className="text-xs text-muted-foreground leading-relaxed">
+                      {item.reasoning}
+                    </p>
+
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs text-muted-foreground">
+                        {item.postCount} posts dianalisis
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <span className="text-xs text-muted-foreground">
+                          Confidence:
+                        </span>
+                        <div className="w-16 h-1.5 bg-muted rounded-full overflow-hidden">
+                          <div
+                            className={cn(
+                              "h-full rounded-full",
+                              item.confidence >= 0.8
+                                ? "bg-green-500"
+                                : item.confidence >= 0.6
+                                ? "bg-amber-500"
+                                : "bg-red-400"
+                            )}
+                            style={{ width: `${item.confidence * 100}%` }}
+                          />
+                        </div>
+                        <span className="text-xs font-medium">
+                          {(item.confidence * 100).toFixed(0)}%
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </ScrollArea>
+      </CardContent>
+    </Card>
+  );
+}
+```
+
+#### `components/dashboard/AutoTradeToggle.tsx`
+
+```tsx
+"use client";
+
+import { useAutoTrade } from "@/hooks/useAutoTrade";
+import { Switch } from "@/components/ui/switch";
+import { Slider } from "@/components/ui/slider";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
+import { AlertTriangle } from "lucide-react";
+import { cn } from "@/lib/utils";
+
+export function AutoTradeToggle() {
+  const { config, updateConfig, tradeLogs, isTrading } = useAutoTrade();
+
+  return (
+    <Card>
+      <CardHeader className="pb-3">
+        <div className="flex items-center justify-between">
+          <CardTitle className="text-base font-semibold">
+            Auto-Trade Settings
+          </CardTitle>
+          <div className="flex items-center gap-3">
+            {isTrading && (
+              <Badge variant="outline" className="text-xs animate-pulse">
+                Executing...
+              </Badge>
+            )}
+            <div className="flex items-center gap-2">
+              <Label htmlFor="auto-trade" className="text-sm cursor-pointer">
+                {config.enabled ? (
+                  <span className="text-green-600 font-medium">Active</span>
+                ) : (
+                  <span className="text-muted-foreground">Inactive</span>
+                )}
+              </Label>
+              <Switch
+                id="auto-trade"
+                checked={config.enabled}
+                onCheckedChange={(enabled) => updateConfig({ enabled })}
+              />
+            </div>
+          </div>
+        </div>
+      </CardHeader>
+
+      <CardContent className="space-y-5">
+        {config.enabled && (
+          <div className="flex items-start gap-2 p-3 bg-amber-50 dark:bg-amber-950 border border-amber-200 dark:border-amber-800 rounded-lg">
+            <AlertTriangle className="h-4 w-4 text-amber-600 flex-shrink-0 mt-0.5" />
+            <p className="text-xs text-amber-700 dark:text-amber-300">
+              Auto-Trade aktif. Bot akan mengeksekusi transaksi secara otomatis
+              berdasarkan sinyal AI. Pastikan konfigurasi risk sudah benar.
+            </p>
+          </div>
+        )}
+
+        {/* Min Confidence Slider */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between">
+            <Label className="text-sm">Min. Confidence AI</Label>
+            <span className="text-sm font-medium tabular-nums">
+              {(config.minConfidence * 100).toFixed(0)}%
+            </span>
+          </div>
+          <Slider
+            min={0.5}
+            max={0.99}
+            step={0.05}
+            value={[config.minConfidence]}
+            onValueChange={([v]) => updateConfig({ minConfidence: v })}
+            disabled={!config.enabled}
+            className={cn(!config.enabled && "opacity-50 pointer-events-none")}
+          />
+          <div className="flex justify-between text-xs text-muted-foreground">
+            <span>Agresif (50%)</span>
+            <span>Konservatif (99%)</span>
+          </div>
+        </div>
+
+        {/* Max Trade Amount */}
+        <div className="space-y-2">
+          <Label className="text-sm">Maks. per Trade (ETH)</Label>
+          <div className="flex items-center gap-2">
+            <Input
+              type="number"
+              min="0.001"
+              max="1"
+              step="0.001"
+              value={config.maxTradeEth}
+              onChange={(e) => updateConfig({ maxTradeEth: e.target.value })}
+              disabled={!config.enabled}
+              className="w-full"
+              placeholder="0.01"
+            />
+            <span className="text-sm text-muted-foreground whitespace-nowrap">
+              ETH
+            </span>
+          </div>
+        </div>
+
+        {/* Slippage Setting */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between">
+            <Label className="text-sm">Slippage Tolerance</Label>
+            <span className="text-sm font-medium tabular-nums">
+              {(config.slippageBps / 100).toFixed(1)}%
+            </span>
+          </div>
+          <Slider
+            min={10}
+            max={200}
+            step={10}
+            value={[config.slippageBps]}
+            onValueChange={([v]) => updateConfig({ slippageBps: v })}
+            disabled={!config.enabled}
+          />
+          <div className="flex justify-between text-xs text-muted-foreground">
+            <span>0.1%</span>
+            <span>2.0% (maks)</span>
+          </div>
+        </div>
+
+        {/* Recent Trade Logs */}
+        {tradeLogs.length > 0 && (
+          <div className="space-y-1.5">
+            <Label className="text-xs text-muted-foreground">
+              Transaksi Terbaru
+            </Label>
+            <div className="space-y-1 max-h-40 overflow-y-auto">
+              {tradeLogs.slice(0, 5).map((log) => (
+                <div
+                  key={log.id}
+                  className="flex items-center justify-between text-xs p-2 rounded border"
+                >
+                  <div className="flex items-center gap-2">
+                    <Badge
+                      variant="outline"
+                      className={cn(
+                        "text-xs px-1.5 py-0",
+                        log.status === "success" && "border-green-500 text-green-600",
+                        log.status === "failed" && "border-red-500 text-red-600",
+                        log.status === "pending" && "border-amber-500 text-amber-600"
+                      )}
+                    >
+                      {log.action}
+                    </Badge>
+                    <span className="text-muted-foreground truncate max-w-[120px]">
+                      {log.reasoning}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 flex-shrink-0">
+                    <div
+                      className={cn(
+                        "h-1.5 w-1.5 rounded-full",
+                        log.status === "success" && "bg-green-500",
+                        log.status === "failed" && "bg-red-500",
+                        log.status === "pending" && "bg-amber-500 animate-pulse"
+                      )}
+                    />
+                    {log.txHash && (
+                      <a
+                        href={`https://basescan.org/tx/${log.txHash}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-blue-500 hover:underline"
+                      >
+                        Tx ↗
+                      </a>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+```
+
+---
+
+## 4. Strategi Keamanan
+
+### 4.1 Pengelolaan API Key dan Private Key
+
+**Prinsip Zero Trust pada Client-Side:**
+
+```
+server-side ONLY:
+  OPENROUTER_API_KEY        → lib/ai/openrouter.ts
+  AGENT_PRIVATE_KEY         → lib/blockchain/viem-client.ts
+  INTERNAL_API_KEY          → app/api/*/route.ts (auth antar service)
+
+client-safe (prefix NEXT_PUBLIC_):
+  NEXT_PUBLIC_APP_URL       → URL aplikasi
+  NEXT_PUBLIC_CHAIN_ID      → 8453 (Base Mainnet)
+  NEXT_PUBLIC_WC_PROJECT_ID → WalletConnect project ID
+```
+
+**File `.env.local` (jangan pernah commit ke git):**
+
+```bash
+# AI
+OPENROUTER_API_KEY=sk-or-v1-xxxxxxxxxxxx
+
+# Blockchain — gunakan dedicated agent wallet, BUKAN wallet utama
+AGENT_PRIVATE_KEY=0xabcdef...  # Wallet khusus bot dengan dana terbatas
+BASE_RPC_URL=https://mainnet.base.org
+
+# Social APIs
+FARCASTER_HUB_URL=https://hub.pinata.cloud
+TWITTER_BEARER_TOKEN=AAAAAxxxxxx
+
+# Internal
+INTERNAL_API_KEY=random-secret-minimum-32-chars
+NEXT_PUBLIC_APP_URL=https://sentimen.ai
+NEXT_PUBLIC_CHAIN_ID=8453
+```
+
+**Validasi di `next.config.ts`:**
+
+```typescript
+// next.config.ts
+const nextConfig = {
+  // Cegah env server bocor ke client bundle
+  serverRuntimeConfig: {
+    openrouterApiKey: process.env.OPENROUTER_API_KEY,
+    agentPrivateKey: process.env.AGENT_PRIVATE_KEY,
+  },
+  publicRuntimeConfig: {
+    appUrl: process.env.NEXT_PUBLIC_APP_URL,
+    chainId: process.env.NEXT_PUBLIC_CHAIN_ID,
+  },
+};
+```
+
+### 4.2 Slippage dan Circuit Breaker
+
+```typescript
+// lib/blockchain/safety-checks.ts
+
+export interface TradeGuard {
+  maxSlippageBps: number;    // Maks 200 bps = 2%
+  maxTradeEthPerTx: number;  // Maks ETH per satu transaksi
+  maxDailyTradeEth: number;  // Maks ETH per hari (daily limit)
+  minConfidence: number;     // Confidence AI minimum
+  cooldownMs: number;        // Jeda antar trade (ms)
+}
+
+const SAFETY_DEFAULTS: TradeGuard = {
+  maxSlippageBps: 200,
+  maxTradeEthPerTx: 0.1,
+  maxDailyTradeEth: 0.5,
+  minConfidence: 0.75,
+  cooldownMs: 30_000,  // 30 detik antar trade
+};
+
+let lastTradeTimestamp = 0;
+let dailyTradeTotal = 0;
+let dailyResetDate = new Date().toDateString();
+
+export function checkTradeGuard(
+  amountEth: number,
+  confidence: number,
+  guard: TradeGuard = SAFETY_DEFAULTS
+): { allowed: boolean; reason?: string } {
+  // Reset daily counter jika hari baru
+  const today = new Date().toDateString();
+  if (today !== dailyResetDate) {
+    dailyTradeTotal = 0;
+    dailyResetDate = today;
+  }
+
+  if (confidence < guard.minConfidence) {
+    return {
+      allowed: false,
+      reason: `Confidence ${confidence} < minimum ${guard.minConfidence}`,
+    };
+  }
+
+  if (amountEth > guard.maxTradeEthPerTx) {
+    return {
+      allowed: false,
+      reason: `Amount ${amountEth} ETH melebihi limit per-tx ${guard.maxTradeEthPerTx} ETH`,
+    };
+  }
+
+  if (dailyTradeTotal + amountEth > guard.maxDailyTradeEth) {
+    return {
+      allowed: false,
+      reason: `Daily limit hampir tercapai (${dailyTradeTotal}/${guard.maxDailyTradeEth} ETH)`,
+    };
+  }
+
+  const now = Date.now();
+  if (now - lastTradeTimestamp < guard.cooldownMs) {
+    const remaining = Math.ceil((guard.cooldownMs - (now - lastTradeTimestamp)) / 1000);
+    return {
+      allowed: false,
+      reason: `Cooldown: tunggu ${remaining} detik lagi`,
+    };
+  }
+
+  // Update counters
+  lastTradeTimestamp = now;
+  dailyTradeTotal += amountEth;
+
+  return { allowed: true };
+}
+```
+
+---
+
+## 5. Roadmap Pengembangan (4 Sprint)
+
+### Sprint 1 — MVP (Minggu 1-2)
+**Target:** Aplikasi berjalan dengan flow dasar tanpa auto-trade
+
+| Task | Detail |
+|---|---|
+| Setup project | `npx create-next-app sentimen-ai --typescript --tailwind --app` |
+| Pasang Shadcn UI | `npx shadcn@latest init` |
+| Konfigurasi Wagmi + Viem | Setup Provider di `app/layout.tsx` |
+| Integrasi Coinbase Smart Wallet | `@coinbase/wallet-sdk` |
+| API Route sentimen | `/api/sentiment/analyze` → OpenRouter |
+| Tampilan feed statis | Komponen SentimentFeed tanpa real-time |
+| Test OpenRouter | Verifikasi response JSON dari Llama-3 |
+
+**Deliverable:** User bisa connect wallet dan melihat analisis sentimen manual
+
+---
+
+### Sprint 2 — Beta Testing (Minggu 3-4)
+**Target:** Real-time stream + Auto-trade dengan mode simulasi (dry-run)
+
+| Task | Detail |
+|---|---|
+| SSE / WebSocket stream | `/api/social/stream` menggunakan `EventSource` |
+| Farcaster Hub client | Fetch cast berdasarkan token keyword |
+| X API v2 client | Filtered stream dengan rules |
+| Bull Queue + Redis | Batch processing post sebelum ke AI |
+| Decision Engine | Logic BUY/SELL/MINT/HOLD |
+| Auto-trade UI | Toggle + slider confidence + limit |
+| Dry-run mode | Simulasi trade tanpa eksekusi nyata |
+| Dashboard layout | Header, sidebar, grid layout responsif |
+
+**Deliverable:** Real-time feed berjalan, auto-trade dalam mode simulasi dapat dipantau
+
+---
+
+### Sprint 3 — Integration (Minggu 5-6)
+**Target:** On-chain execution live di Base Mainnet (dengan dana minimal)
+
+| Task | Detail |
+|---|---|
+| Viem swap function | `executeSwap()` dengan simulasi pre-flight |
+| Safety guards | Slippage, circuit breaker, daily limit |
+| Clanker integration | Token launch via Clanker contract di Base |
+| Basescan Tx tracking | Link transaksi ke Basescan |
+| Error handling | Retry logic, notifikasi gagal |
+| Trade history | Simpan log ke database (Supabase/PlanetScale) |
+| Telegram/Discord alert | Notifikasi saat bot execute trade |
+| Monitoring | Sentry + logging structured |
+
+**Deliverable:** Bot berjalan live di Base dengan dana uji (0.1 ETH max)
+
+---
+
+### Sprint 4 — Launch (Minggu 7-8)
+**Target:** Produksi siap dengan multi-user dan keamanan penuh
+
+| Task | Detail |
+|---|---|
+| Auth multi-user | NextAuth.js + Wallet sign-in |
+| Per-user config | Setiap user punya setting bot sendiri |
+| Performance | Cache Redis untuk hasil AI (TTL 5 menit) |
+| Rate limit ketat | API rate limit per user |
+| Audit keamanan | Review seluruh server-side code |
+| Deployment | Vercel (frontend) + Railway (queue/workers) |
+| Dokumentasi | README, API docs, cara penggunaan |
+| Landing page | Marketing page `sentimen.ai` |
+
+**Deliverable:** Aplikasi live, siap untuk user eksternal
+
+---
+
+## 6. Rekomendasi Model OpenRouter
+
+### Perbandingan Model Gratis untuk Analisis Sentimen
+
+| Model | Kecepatan | Akurasi JSON | Konteks | Rekomendasi |
+|---|---|---|---|---|
+| `meta-llama/llama-3.1-8b-instruct:free` | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐ | 128K | **Pilihan Utama** |
+| `mistralai/mistral-7b-instruct:free` | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ | 32K | Fallback #1 |
+| `microsoft/phi-3-mini-128k-instruct:free` | ⭐⭐⭐⭐ | ⭐⭐⭐ | 128K | Fallback #2 |
+| `google/gemma-2-9b-it:free` | ⭐⭐⭐ | ⭐⭐⭐⭐ | 8K | Cadangan |
+
+### Mengapa Llama-3.1 8B sebagai Pilihan Utama?
+
+1. **JSON compliance terbaik** di kelas free tier — sangat jarang menghasilkan output non-JSON
+2. **Konteks 128K** memungkinkan analisis ratusan post sekaligus
+3. **Latensi rendah** — penting untuk sistem real-time
+4. **Gratis tanpa batas** di OpenRouter (dengan rate limit wajar)
+5. **Instruksi following** sangat baik — patuh pada format output yang diminta
+
+### Konfigurasi Optimal
+
+```typescript
+// Untuk analisis sentimen: temperature sangat rendah
+temperature: 0.1
+
+// Batasi output karena kita hanya butuh JSON kecil
+max_tokens: 512
+
+// Paksa JSON mode jika model mendukung
+response_format: { type: "json_object" }
+```
+
+---
+
+## Catatan Tambahan
+
+### Farcaster Hub Client Dasar
+
+```typescript
+// lib/social/farcaster.ts
+export async function searchCastsByKeyword(keyword: string, limit = 50) {
+  const response = await fetch(
+    `${process.env.FARCASTER_HUB_URL}/v1/castsByMention?fid=...&pageSize=${limit}`,
+    {
+      headers: { "Content-Type": "application/json" },
+    }
+  );
+  const data = await response.json();
+  return data.messages ?? [];
+}
+```
+
+### X/Twitter Filtered Stream
+
+```typescript
+// lib/social/twitter.ts
+export async function createFilteredStream(rules: string[]) {
+  // Tambahkan rules
+  await fetch("https://api.twitter.com/2/tweets/search/stream/rules", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${process.env.TWITTER_BEARER_TOKEN}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      add: rules.map((value) => ({ value })),
+    }),
+  });
+
+  // Connect ke stream
+  return fetch("https://api.twitter.com/2/tweets/search/stream", {
+    headers: {
+      Authorization: `Bearer ${process.env.TWITTER_BEARER_TOKEN}`,
+    },
+  });
+}
+```
+
+---
+
+*Panduan ini dibuat sebagai boilerplate siap pakai. Sesuaikan address kontrak, token pairs, dan parameter keamanan dengan kebutuhan spesifik project Anda sebelum deploy ke mainnet.*
